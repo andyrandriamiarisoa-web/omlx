@@ -60,7 +60,11 @@ def _register_mtp_classes(mod: Any) -> None:
                 idx_head_dim=mtp_dsa.get("head_dim", args.dsa_head_dim),
                 idx_norm_eps=mtp_dsa.get("norm_eps", args.dsa_norm_eps),
             )
-            self.shortcut_pre_norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+            self.shortcut_moe = bool(mtp_cfg.get("shortcut_moe", False))
+            if self.shortcut_moe:
+                self.shortcut_pre_norm = nn.RMSNorm(
+                    args.hidden_size, eps=args.rms_norm_eps
+                )
             self.post_attention_layernorm = nn.RMSNorm(
                 args.hidden_size, eps=args.rms_norm_eps
             )
@@ -72,9 +76,10 @@ def _register_mtp_classes(mod: Any) -> None:
             mask: Optional[Any] = None,
             cache: Optional[Any] = None,
         ) -> mx.array:
-            shortcut = self.shortcut_pre_norm(x)
+            shortcut = self.shortcut_pre_norm(x) if self.shortcut_moe else None
             x = x + self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
-            x = x + self.mlp(self.post_attention_layernorm(x), shortcut)
+            post = self.post_attention_layernorm(x)
+            x = x + self.mlp(post, shortcut if shortcut is not None else post)
             return x
 
     class NemoChonkMTPModule(nn.Module):

@@ -58,6 +58,7 @@ def _tiny_config(with_mtp: bool = True) -> dict:
         cfg["mtp"] = {
             "n_layers": 1,
             "depth": 3,
+            "shortcut_moe": True,
             "dsa": {"topk": 4, "n_heads": 2, "head_dim": 32, "norm_eps": 1e-6},
         }
     return cfg
