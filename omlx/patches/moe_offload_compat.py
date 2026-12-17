@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 from functools import lru_cache
 from pathlib import Path
 
@@ -23,6 +24,7 @@ _SUPPORTED_TYPES = frozenset(
         "minicpmv4_7",
         "inkling2_loop",
         "bailing_hybrid",
+        "nemochonk",
     }
 )
 
@@ -73,40 +75,52 @@ def _inspect(path, signature):
     from .moe_expert_offload import CheckpointExpertStore, _qwen35_checkpoint_prefix
 
     text = raw.get("text_config", raw)
-    if kind == "bailing_hybrid":
-        count = int(text.get("num_experts") or 0)
-        first_moe = int(text.get("first_k_dense_replace") or 0)
-        moe_freq = int(text.get("moe_layer_freq") or 1)
-    elif kind in ("glm_moe_dsa", "deepseek_v4", "glm5_next", "inkling2_loop"):
-        count = int(text.get("n_routed_experts") or 0)
-        first_moe = int(text.get("first_k_dense_replace") or 0)
-        moe_freq = int(text.get("moe_layer_freq") or 1)
-    else:
-        count = int(text.get("num_experts") or 0)
+    if kind == "nemochonk":
+        moe = text.get("moe") if isinstance(text.get("moe"), dict) else {}
+        count = int(moe.get("num_experts") or 0)
+        hidden = int(moe.get("expert_latent_dim") or 0)
+        intermediate = int(moe.get("expert_hidden_dim") or 0)
+        blocks = re.findall(r"[M*][-E]?", str(text.get("hybrid_layer_pattern") or ""))
+        layers = len(blocks)
         first_moe, moe_freq = 0, 1
-    layers = int(text.get("num_hidden_layers") or 0)
-    hidden = int(text.get("hidden_size") or 0)
-    intermediate = int(
-        text.get(
-            "intermediate_size"
-            if kind in ("olmoe", "inkling2_loop")
-            else "moe_intermediate_size"
+        sparse_layers = {i for i, b in enumerate(blocks) if "E" in b}
+        if not sparse_layers:
+            return False, "The model does not have the supported MoE geometry."
+    else:
+        if kind == "bailing_hybrid":
+            count = int(text.get("num_experts") or 0)
+            first_moe = int(text.get("first_k_dense_replace") or 0)
+            moe_freq = int(text.get("moe_layer_freq") or 1)
+        elif kind in ("glm_moe_dsa", "deepseek_v4", "glm5_next", "inkling2_loop"):
+            count = int(text.get("n_routed_experts") or 0)
+            first_moe = int(text.get("first_k_dense_replace") or 0)
+            moe_freq = int(text.get("moe_layer_freq") or 1)
+        else:
+            count = int(text.get("num_experts") or 0)
+            first_moe, moe_freq = 0, 1
+        layers = int(text.get("num_hidden_layers") or 0)
+        hidden = int(text.get("hidden_size") or 0)
+        intermediate = int(
+            text.get(
+                "intermediate_size"
+                if kind in ("olmoe", "inkling2_loop")
+                else "moe_intermediate_size"
+            )
+            or 0
         )
-        or 0
-    )
+        # glm5_next picks sparse layers per layer, not by frequency.
+        sparse_layers = None
+        if kind == "glm5_next":
+            types = text.get("mlp_layer_types")
+            if not isinstance(types, list) or len(types) != layers:
+                return False, "The model does not have the supported MoE geometry."
+            sparse_layers = {i for i, t in enumerate(types) if t == "sparse"}
+            if not sparse_layers:
+                return False, "The model does not have the supported MoE geometry."
     if min(count, layers, hidden, intermediate) <= 0 or (
         kind == "gemma4" and not text.get("enable_moe_block")
     ):
         return False, "The model does not have the supported MoE geometry."
-    # glm5_next picks sparse layers per layer, not by frequency.
-    sparse_layers = None
-    if kind == "glm5_next":
-        types = text.get("mlp_layer_types")
-        if not isinstance(types, list) or len(types) != layers:
-            return False, "The model does not have the supported MoE geometry."
-        sparse_layers = {i for i, t in enumerate(types) if t == "sparse"}
-        if not sparse_layers:
-            return False, "The model does not have the supported MoE geometry."
     quant = raw.get("quantization", text.get("quantization"))
     if not isinstance(quant, dict):
         return False, "Expert offload requires an MLX quantized checkpoint."
@@ -118,7 +132,7 @@ def _inspect(path, signature):
             continue  # dense layer (GLM's first_k_dense_replace)
         if sparse_layers is not None and layer not in sparse_layers:
             continue  # dense layer (glm5_next's mlp_layer_types)
-        if kind in ("olmoe", "glm_moe_dsa", "bailing_hybrid"):
+        if kind in ("olmoe", "glm_moe_dsa", "bailing_hybrid", "nemochonk"):
             parent = f"model.layers.{layer}.mlp"
             prefix = parent + ".switch_mlp"
         elif kind in ("qwen4_exp", "qwen4_moe", "qwen3_5_moe", "minicpmv4_7"):
@@ -142,9 +156,13 @@ def _inspect(path, signature):
             (("w13", 2 * intermediate, hidden), ("w2", hidden, intermediate))
             if kind == "inkling2_loop"
             else (
-                ("gate_proj", intermediate, hidden),
-                ("up_proj", intermediate, hidden),
-                ("down_proj", hidden, intermediate),
+                (("w1", intermediate, hidden), ("w2", hidden, intermediate))
+                if kind == "nemochonk"
+                else (
+                    ("gate_proj", intermediate, hidden),
+                    ("up_proj", intermediate, hidden),
+                    ("down_proj", hidden, intermediate),
+                )
             )
         )
         first = f"{prefix}.{projs[0][0]}.weight"
@@ -156,6 +174,7 @@ def _inspect(path, signature):
             "minicpmv4_7",
             "inkling2_loop",
             "bailing_hybrid",
+            "nemochonk",
         ) and not store.has(first):
             # These adapters read the stacked slabs positionally; a
             # per-expert layout wraps nothing.

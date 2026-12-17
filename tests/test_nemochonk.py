@@ -170,3 +170,106 @@ def test_mistral_think_tags_streaming():
     c_parts.append(cd)
     assert "".join(t_parts) == "plan [a] done"
     assert "".join(c_parts) == "result [1, 2] [link](x)"
+
+
+def test_nemochonk_moe_expert_offload_parity_and_mtp():
+    import json
+    import tempfile
+    from pathlib import Path
+    from mlx.utils import tree_flatten
+
+    from omlx.patches.moe_expert_offload import (
+        apply_moe_expert_offload,
+        estimate_offload_admission_bytes,
+        materialize_offload_state,
+        moe_offload_stats,
+    )
+    from omlx.patches.moe_offload_compat import moe_offload_compatibility
+    from omlx.patches.nemochonk.moe_offload import OffloadedSwitchSquaredReluMLP
+
+    apply_nemochonk_patch()
+    assert apply_mlx_lm_mtp_patch()
+    import mlx_lm.models.nemochonk as nc
+
+    cfg = _tiny_config(with_mtp=True)
+    cfg["moe"]["num_experts"] = 16
+    cfg["moe"]["num_experts_per_tok"] = 2
+    cfg["quantization"] = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+
+    mx.random.seed(42)
+    set_mtp_active(True)
+    set_mtp_depth(2)
+    try:
+        args = nc.ModelArgs.from_dict(cfg)
+        ref = nc.Model(args)
+        nn.quantize(
+            ref,
+            group_size=32,
+            bits=4,
+            mode="mxfp4",
+            class_predicate=lambda p, m: hasattr(m, "to_quantized")
+            and "switch_mlp" in p,
+        )
+        mx.eval(ref.parameters())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp)
+            (model_dir / "config.json").write_text(json.dumps(cfg))
+            weights = dict(tree_flatten(ref.parameters()))
+            mx.save_safetensors(str(model_dir / "model.safetensors"), weights)
+
+            ok, reason = moe_offload_compatibility(model_dir)
+            assert ok, f"expected compatible, got: {reason}"
+
+            full_size = (model_dir / "model.safetensors").stat().st_size
+            est_all = estimate_offload_admission_bytes(
+                model_dir, full_size, resident_fraction=0.5, mtp_resident=False
+            )
+            est_mtp = estimate_offload_admission_bytes(
+                model_dir, full_size, resident_fraction=0.5, mtp_resident=True
+            )
+            assert est_all < est_mtp < full_size
+
+            # Build fresh copy with identical weights, then offload at 50% (cap=8/16).
+            off = nc.Model(args)
+            nn.quantize(
+                off,
+                group_size=32,
+                bits=4,
+                mode="mxfp4",
+                class_predicate=lambda p, m: hasattr(m, "to_quantized")
+                and "switch_mlp" in p,
+            )
+            off.load_weights(list(weights.items()), strict=True)
+
+            wrapped = apply_moe_expert_offload(
+                off, model_dir, resident_fraction=0.5, mtp_resident=True
+            )
+            assert wrapped == 2  # "M-*EME" has 2 backbone MoE layers
+            assert not isinstance(
+                off.mtp.layer.mlp.switch_mlp, OffloadedSwitchSquaredReluMLP
+            )
+            assert materialize_offload_state(off) == 2
+
+            # Long enough prompt to touch >8 unique experts (forces chunked prefill).
+            prompt = mx.array([list(range(1, 33))], dtype=mx.int32)
+            step_tok = mx.array([[33]], dtype=mx.int32)
+
+            ref_cache = ref.make_cache()
+            ref_pre = ref(prompt, cache=ref_cache)
+            ref_dec = ref(step_tok, cache=ref_cache)
+
+            off_cache = off.make_cache()
+            off_pre = off(prompt, cache=off_cache)
+            off_dec = off(step_tok, cache=off_cache)
+            mx.eval(ref_pre, ref_dec, off_pre, off_dec)
+
+            assert mx.allclose(ref_pre, off_pre, atol=2e-2).item()
+            assert mx.allclose(ref_dec, off_dec, atol=2e-2).item()
+
+            stats = moe_offload_stats(off)
+            assert stats["layers"] == 2
+            assert stats["misses"] > 0
+            assert stats["fetched_bytes"] > 0
+    finally:
+        set_mtp_active(False)

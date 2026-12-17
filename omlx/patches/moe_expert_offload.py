@@ -89,10 +89,12 @@ def _minimum_experts(model_dir):
         return 8
     config = json.loads(path.read_text())
     text = config.get("text_config", config)
+    moe = text.get("moe") if isinstance(text.get("moe"), dict) else {}
     return max(
         8,
         *(
-            int(text.get(k) or 0)
+            int(src.get(k) or 0)
+            for src in (text, moe)
             for k in (
                 "num_experts_per_tok",
                 "num_experts_per_token",
@@ -1148,6 +1150,12 @@ def apply_moe_expert_offload(
         wrapped += apply_inkling2_moe_expert_offload(
             model, model_dir, resident_fraction
         )
+    if kind == "nemochonk":
+        from .nemochonk.moe_offload import apply_nemochonk_moe_expert_offload
+
+        wrapped += apply_nemochonk_moe_expert_offload(
+            model, model_dir, resident_fraction, mtp_resident=mtp_resident
+        )
     total_bytes = resident_bytes = 0
     staging_sizes = {}
     staging_requested = (
@@ -1265,7 +1273,9 @@ def estimate_offload_admission_bytes(
                 return full_size
             if kind == "inkling2_loop":
                 projs, nvfp4_ok = ("w13", "w2"), True
-            if kind in ("qwen3_5_moe", "qwen4_moe", "inkling2_loop"):
+            if kind == "nemochonk":
+                projs = ("w1", "w2")
+            if kind in ("qwen3_5_moe", "qwen4_moe", "inkling2_loop", "nemochonk"):
                 from .moe_offload_compat import moe_offload_compatibility
 
                 if not moe_offload_compatibility(model_dir)[0]:
