@@ -1290,6 +1290,7 @@ def estimate_offload_admission_bytes(
         stacked: dict[str, dict] = {}
         per_expert: dict[str, dict] = {}
         nvfp4: set[str] = set()
+        dropped_mtp_bytes = 0
 
         for shard in sorted(Path(model_dir).glob("*.safetensors")):
             with open(shard, "rb") as f:
@@ -1298,13 +1299,16 @@ def estimate_offload_admission_bytes(
             for name, spec in header.items():
                 if name == "__metadata__":
                     continue
-                if mtp_resident and _is_mtp_path(name):
-                    # The draft head stays resident (glm5_next / qwen4_exp
-                    # Lightning MTP + offload): its slab must not be discounted
-                    # here, or admission overcommits by exactly the bytes the
-                    # adapter refuses to offload.
-                    continue
                 b0, b1 = spec["data_offsets"]
+                if _is_mtp_path(name):
+                    if mtp_resident:
+                        # The draft head stays resident (glm5_next / qwen4_exp /
+                        # nemochonk MTP + offload): its slab must not be discounted.
+                        continue
+                    if kind == "nemochonk":
+                        # NemoChonk's sanitize() drops mtp.* when MTP is disabled.
+                        dropped_mtp_bytes += b1 - b0
+                        continue
                 m = _PER_EXPERT_PROJ_RE.match(name)
                 if m:
                     b = per_expert.setdefault(
@@ -1350,9 +1354,10 @@ def estimate_offload_admission_bytes(
             n = len(per_e)
             capacity = min(n, max(minimum, round(n * resident_fraction)))
             saved += b["bytes"] * (1.0 - capacity / n)
+        saved += dropped_mtp_bytes
         if saved <= 0:
             return full_size
-        return full_size - int(saved)
+        return max(0, full_size - int(saved))
     except Exception:
         logger.debug("offload admission estimate failed", exc_info=True)
         return full_size
